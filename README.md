@@ -125,7 +125,7 @@ if (DXGI.GetTargetStrip(0, stripX, stripY, stripW)) {
 
 ### Приоритет 1 — критические
 
-- [ ] `_CopyRegion` → утечка `pTex2D`: после успешного копирования `ObjRelease(pTex2D)` отсутствует перед `return 1` — прямая утечка COM-объекта на каждом успешном захвате кадра.
+- [ ] **`_CopyRegion` → рефакторинг на `try/finally`:** `ObjRelease(pTex2D)` на текущий момент стоит на всех путях выхода (включая успешный), но освобождение размазано по веткам. Обернуть тело функции в `try { ... } finally { ObjRelease(pTex2D) }`, чтобы гарантировать освобождение при любых будущих правках (новая ветка `return`, исключение, `throw`). Сейчас это **не утечка**, а страховка от регрессии.
 - [ ] `_Grab` при `CacheMs = 0` и `TimeoutMs = 0`: ветка `if (this.frameValid && this.TimeoutMs = 0) return 0` делает недостижимым код повторной попытки с таймаутом 16 мс. При смене области сканирования в боевом режиме свежий кадр никогда не будет получен.
 - [ ] `_RecreateAll`: после `_CreateStaging()` не проверяется возврат — при ошибке `_InitOutputs()` всё равно вызовется.
 
@@ -149,7 +149,7 @@ if (DXGI.GetTargetStrip(0, stripX, stripY, stripW)) {
 
 ### v0.2 — стабилизация (ближайший релиз)
 
-- [ ] Исправить утечку `pTex2D` в `_CopyRegion`.
+- [ ] `_CopyRegion`: переписать освобождение `pTex2D` через `try/finally` (рефакторинг, не баг).
 - [ ] Починить логику `_Grab` при `CacheMs = 0` / `TimeoutMs = 0`.
 - [ ] Добавить проверку возврата `_CreateStaging()` в `_RecreateAll`.
 - [ ] Пересмотреть `minHits` в `_ScanShieldOnce` (сброс счётчиков).
@@ -193,7 +193,7 @@ if (DXGI.GetTargetStrip(0, stripX, stripY, stripW)) {
 - (пока пусто)
 
 #### Known issues
-- Утечка `pTex2D` в `_CopyRegion`.
+- `_CopyRegion`: освобождение `pTex2D` размазано по веткам — рекомендуется `try/finally` для защиты от регрессий (утечки на текущий момент нет).
 - Недостижимая ветка повторной попытки в `_Grab` при `CacheMs = 0` / `TimeoutMs = 0`.
 - Нет проверки возврата `_CreateStaging()` в `_RecreateAll`.
 - `minHits` в `_ScanShieldOnce` не сбрасывается между строками.
