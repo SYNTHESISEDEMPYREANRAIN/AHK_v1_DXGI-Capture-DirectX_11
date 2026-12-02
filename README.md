@@ -119,6 +119,168 @@ if (DXGI.GetTargetStrip(0, stripX, stripY, stripW)) {
 
 ---
 
+## Пример использования: AutoLimb
+
+Ниже — упрощённый боевой цикл, демонстрирующий реальное применение библиотеки. **Не production-ready:** см. комментарии в коде и раздел «Известные проблемы».
+
+```autohotkey
+AutoLimb:
+{
+    if (AutoLimb_Running || IsChatActive || !A_IsAdmin)
+        return
+
+    AutoLimb_Running := true
+
+    tDetect     := 0
+    tShootStart := 0
+    tShieldGone := 0
+    tGoneStart  := 0
+    shotBursts  := 0
+    sawPurple   := false
+    shooting    := false
+    errCount    := 0
+
+    DllCall("QueryPerformanceFrequency", "Int64*", qpf)
+    goneTicks := Round(8 * (qpf ? qpf : 10000000) / 1000)   ; 8 мс
+
+    targetHwnd := WinExist("ahk_exe Warframe.x64.exe")
+
+    DXGI.Configure({"TimeoutMs": 0, "CacheMs": 0, "IgnoreCursor": 1})
+
+    if (!DXGI.GetTargetStrip(targetHwnd, stripX, stripY, stripW)) {
+        WriteLog("AutoLimb: GetTargetStrip fail (" DXGI.LastError ")")
+        AutoLimb_Running := false
+        return
+    }
+
+    if (!DXGI.EnsureReady()) {
+        WriteLog("AutoLimb: dxgi init fail (" DXGI.LastError ")")
+        AutoLimb_Running := false
+        return
+    }
+
+    comboHoldUs := Round(DXGI.FrameMs * 2 * 1000)
+
+    While GetKeyState(AutoLimbKey, "P")
+    {
+        if (IsChatActive)
+            break
+        if (DllCall(FnGetForegroundWindow, "Ptr") != targetHwnd)
+            break
+
+        state := DXGI.ScanShieldStripFast(stripX, stripY, 2)
+
+        if (state = -1) {
+            errCount++
+            if (errCount > 30) {
+                WriteLog("AutoLimb: abort due to DXGI errors (" DXGI.LastError ")")
+                break
+            }
+            NtDelayUs(1500)
+            continue
+        }
+        errCount := 0
+
+        if (state = 1 || state = 2)
+        {
+            ; цвет есть: таймер отсутствия сброшен (сбрасывается и при state = 2)
+            if (!tDetect)
+                QPC(tDetect)
+            QPC(tShieldGone)
+            tGoneStart := 0
+
+            if (isHost = 2) {
+                ; клиент: только удержание F9, без "5"
+                if (state = 1)
+                    sawPurple := true
+
+                if (!shooting) {
+                    shooting := true
+                    shotBursts++
+                    if (!tShootStart)
+                        QPC(tShootStart)
+                    SendInputBuf(pF9Down, 1)
+                }
+            }
+            else {
+                if (state = 1) {
+                    ; хост + фиолетовый: комбо F9 down + 5 down + 5 up одним SendInput
+                    sawPurple := true
+                    if (!shooting) {
+                        SendInputBuf(pCombo, 3)
+                        shotBursts++
+                        if (!tShootStart)
+                            QPC(tShootStart)
+                        NtDelayUs(comboHoldUs)        ; 1–2 кадра удержания
+                        SendInputBuf(pF9Up, 1)
+                        DXGI.ClearCache()             ; следующий кадр — заново
+                    }
+                }
+                else if (state = 2) {
+                    ; хост + розовый: удержание F9 до исчезновения цвета
+                    if (!shooting) {
+                        shooting := true
+                        shotBursts++
+                        if (!tShootStart)
+                            QPC(tShootStart)
+                        SendInputBuf(pF9Down, 1)
+                    }
+                }
+            }
+        }
+        else
+        {
+            QPC(tNow)
+            if (!tGoneStart)
+                tGoneStart := tNow
+
+            if (shooting && (tNow - tGoneStart) >= goneTicks) {
+                SendInputBuf(pF9Up, 1)
+                shooting := false
+                tLastShot := tNow
+                tGoneStart := 0
+            }
+        }
+
+        if (DXGI.LastGrabStatus = 2)
+            NtDelayUs(500)                            ; кадр не менялся
+    }
+
+    SendInputBuf(pF9Up, 1)                            ; гарантированный отпуск F9
+    DXGI.ClearCache()                                 ; дубликатор оставляем живым
+
+    if (sawPurple && tDetect) {
+        ShieldIndex := (ShieldIndex ? ShieldIndex : 0) + 1
+        reactMs := tShootStart ? MeasureTime(tDetect, tShootStart) : 0
+        breakMs := (tShootStart && tShieldGone) ? MeasureTime(tShootStart, tShieldGone) : 0
+        totalMs := tShieldGone ? MeasureTime(tDetect, tShieldGone) : 0
+        WriteLog("AutoShield [#" ShieldIndex " | host=" isHost "]: react=" reactMs "ms -> break=" breakMs "ms (total=" totalMs "ms, bursts=" shotBursts ")")
+    }
+
+    AutoLimb_Running := false
+    return
+}
+```
+**Что демонстрирует пример:**
+
+- Полный жизненный цикл: `Configure` → `GetTargetStrip` → `EnsureReady` → цикл `ScanShieldStripFast` → гарантированный `SendInputBuf(pF9Up, 1)`.
+- Обработка ошибок: счётчик `errCount` с порогом 30 и логом.
+- Разделение хост/клиент (`isHost = 2`) — библиотека не навязывает одну стратегию.
+- Использование `LastGrabStatus = 2` → `NtDelayUs(500)` — ровно тот паттерн, для которого поле и задумывалось.
+- Тайминги через QPC (`goneTicks`), а не `Sleep`.
+- `DXGI.ClearCache()` после комбо — чтобы следующий кадр читался заново, а не из кэша.
+
+**Что стоит поправить перед публикацией (TODO для примера):**
+
+- [ ] Унифицировать QPC: в ветке `else` используется прямой `DllCall("QueryPerformanceCounter", ...)`, в остальных — обёртка `QPC()`. Выбрать один стиль.
+- [ ] Рассинхрон `goneTicks` / комментария: `goneTicks` считается от 8 мс, а в комментарии осталось `>= 14`. Либо пересчитать под 14 мс, либо поправить комментарий.
+- [ ] `tLastShot` присваивается, но нигде не используется — убрать или показать применение.
+- [ ] `tShootStart` / `tShieldGone` инициализируются нулём; `0` означает «не было». Добавить комментарий, чтобы читатель не принял за баг.
+- [ ] `ShieldIndex` — убедиться, что переменная объявлена (`global ShieldIndex` или `IsSet`).
+- [ ] `comboHoldUs` зависит от `DXGI.FrameMs`; если `GetTargetStrip` не вызвался, `FrameMs` останется дефолтным 16.67. Проверить `DXGI.FrameMs > 0` или захардкодить безопасное значение.
+- [ ] `FnGetForegroundWindow` требует `InitCore()` — добавить комментарий или явный вызов.
+- [ ] `isHost` — глобальная переменная, нигде в примере не объявлена. Добавить комментарий или передавать параметром.
+
 ## Известные проблемы и TODO
 
 Ниже — перечень проблем, найденных при ревью кода, с приоритетом исправления.
