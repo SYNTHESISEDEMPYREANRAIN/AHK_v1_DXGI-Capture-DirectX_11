@@ -1,33 +1,58 @@
-; =============================================================================
+﻿; =============================================================================
 ;  dx11sc.ahk — захват экрана через DXGI Desktop Duplication + поиск цвета
-;  Версия для проекта: Win 11 / AHK 1.1.37.2 x64 / монитор 5120x1440@165 -> 240+
 ;
-;  отличие от предыдущей версии
-;   - кэш кадра считается по QPC, а не по A_TickCount (у того шаг ~15.6 мс,
-;     что бесполезно при 6 мс/кадр и тем более при 4 мс/кадр)
-;   - LastGrabStatus: 1 = свежий кадр, 2 = кэш/WAIT_TIMEOUT, 0 = нет данных,
-;     -1 = ошибка. Внешний код по нему решает, спать 0.5 мс или нет
-;   - на WAIT_TIMEOUT кэш отдаётся ТОЛЬКО при this.frameValid = 1 (жёсткая
-;     проверка), иначе 0 — иначе можно бесконечно сканировать мусор
-;   - ScanShieldStripFast: оба цвета щита за один захват и один Map, step=1,
-;     анти-блик minHits (по умолчанию 2 пикселя)
-;   - Configure() и EnsureReady(): быстрая смена режима и безопасный старт
-;     без ReleaseAllDups() в конце каждого выстрела
-;   - дубликатор живёт между фазами боя (убивает FPS именно пересоздание)
+;  ВЕРСИЯ : FIX-01 … FIX-15 (набор известных недочётов закрыт)
+;  СРЕДА  : Win 10 / Win 11 (Win 8.1 — без крэша, FIX-08)
+;           AutoHotkey 1.1.37.2 x64 (проверка версии в _Init не менялась)
+;  ВЫХОД  : 5120x1440 @ 165 … 240+ Гц, боевой режим TimeoutMs = 0
 ;
-;  (то, чем пользуется главный скрипт):
 ;    MakeDpiAware()
-;    DXGI := new DXGICapture(OutputIndex, MaxW, MaxH)
-;    DXGI.ok / DXGI.LastError / DXGI.LastGrabStatus / DXGI.LastPresentTime
-;    DXGI.Configure({TimeoutMs, CacheMs, StripW, IgnoreCursor, OutputIndex})
-;    DXGI.EnsureReady()                 ; старт/восстановление дубликатора
-;    DXGI.GetTargetStrip(hwnd, x, y, w) ; привязка полосы к окну игры
-;    DXGI.ScanShieldStripFast(x, y, minHits) -> 0/1/2/-1
-;    DXGI.FindPixel(x1,y1,x2,y2,color,tol,step) -> 0|-1|{x,y}
-;    DXGI.Scan / ScanZones / FlushFrame / ClearCache / SetMaxSize
-;    DXGI.ReleaseAllDups()              ; только при выходе/смене монитора
+;    InitCore()
+;    DXGI := new DXGICapture(0, 176, 64)                  ; 3 аргумента
+;    DXGI.ok / DXGI.SelfTest() / DXGI.LastError / DXGI.LastGrabStatus
+;    DXGI.FrameMs / DXGI.StripW / DXGI.TimeoutMs / DXGI.CacheMs
+;    DXGI.pDupl                                            ; if (!DXGI.pDupl)
+;    DXGI.Configure({"TimeoutMs":0, "CacheMs":0, "IgnoreCursor":1})
+;    DXGI.GetTargetStrip(hwnd, stripX, stripY, stripW)     ; ByRef + 1/0
+;    DXGI.EnsureReady() / DXGI.EnsureReady(10, 5)
+;    DXGI.InitDuplication()                                ; 0/1
+;    DXGI.FlushFrame() / DXGI.ClearCache()
+;    DXGI.ScanShieldStripFast(stripX, stripY, 2)           ; 0/1/2/-1
+;    DXGI.Scan(2630, 825, 13, 15, 0xa3261b, 24, 1, 1)      ; 1/0
+;    DXGI.ScanZones(zones, 0)                              ; ""/name
+;    DXGI.ReleaseDupl() / DXGI.ReleaseAllDups()            ; ReleaseDupl — алиас
+;    DXGI.GetHRErrorText()                                 ; ветка ошибки в _main
+;
+;  ---------------------------------------------------------------------------
+;  НОВОЕ (добавлено, обратная совместимость полная)
+;  ---------------------------------------------------------------------------
+;    DXGI.SetScanLimits(maxW, maxH)   ; один большой staging вместо плиток
+;    DXGI.PixelSearch(x1,y1,x2,y2,color,var,step)  ; сигнатура AHK PixelSearch
+;    DXGI.ScanStrip(x, y, color, var, toMs, step)
+;
+;  ---------------------------------------------------------------------------
+;  ИНДЕКС ПРАВОК
+;  ---------------------------------------------------------------------------
+;    FIX-01 _UnmapPixels не падает, если _Init умер до _CreateDevice
+;    FIX-02 _CopyRegion(d,lx,ly,w,h,dstX,dstY:=0) — адресация по строкам staging
+;    FIX-03 ScanZones: страницы, ОДИН кадр, произвольные зоны, ScanZones(zones,0)
+;    FIX-04 timeoutMs — параметром; this.TimeoutMs больше НИКОГДА не пишется
+;    FIX-05 _ScanShieldOnce реально использует step
+;    FIX-06 FlushFrame обрабатывает ошибку _Acquire (-1)
+;    FIX-07 REF_* -> поля объекта + Configure({RefH,RefW,RefY,RefDX})
+;    FIX-08 MakeDpiAware: fallback -3 (Win 8.1)
+;    FIX-09 явная инициализация COM/буферов в __New; LastError вместо молчания
+;    FIX-10 алиасы старого API (_main не правим)
+;    FIX-11 Scan не отказывает при W>MaxW || H>MaxH — FindPixel сам режет
+;    FIX-12 SetScanLimits(maxW,maxH) с проверкой лимита D3D11
+;    FIX-13 ScanZones режет зону по x при cw>MaxW (а не обрезает — не теряем данные)
+;    FIX-14 PixelSearch — сигнатура AHK
+;    FIX-15 SetMaxSize защищён от гигантских значений (+ откат при сбое)
 ; =============================================================================
 
+
+; [FIX-08] SetThreadDpiAwarenessContext есть только с Win10.
+; -4 = PER_MONITOR_AWARE_V2, -3 = PER_MONITOR_AWARE (Win 8.1 — бережём).
 MakeDpiAware() {
     try {
         if !DllCall("SetThreadDpiAwarenessContext", "Ptr", -4, "Ptr")
@@ -39,6 +64,20 @@ MakeDpiAware() {
 class DXGICapture {
 
     __New(OutputIndex := 0, MaxW := 256, MaxH := 64) {
+        ; [FIX-09] ВСЕ COM-поля и указатели на vtable «обнулены» ДО _Init.
+        ; раньше при падении _Init (A_PtrSize != 8 / старая версия AHK) поля
+        ; оставались "" (пустая строка), и __Delete -> _UnmapPixels ->
+        ; DllCall("", ...) ронял скрипт - теперь это числовые нули
+        this.pDevice     := 0
+        this.pContext    := 0
+        this.pStagingTex := 0
+        this.fnMap       := 0
+        this.fnUnmap     := 0
+        this.fnCopy      := 0
+        this.pDupl       := 0
+        this.fnAcquire   := 0
+        this.fnRelease   := 0
+
         this.TimeoutMs        := 4         ; мс ожидания кадра (боевой режим: 0)
         this.DefaultStep      := 1
         this.DefaultVariation := 48
@@ -49,32 +88,42 @@ class DXGICapture {
         this.FrameMs          := 16.67
         this.AutoCacheMs      := 0         ; ~60% времени кадра монитора
 
+        ; [FIX-07] эталонные размеры полосы (были static REF_* в GetTargetStrip,
+        ; т.е. жёстко под мой 5120x1440). теперь это поля и их можно менять
+        ; через Configure({RefH:1080, RefW:132, RefY:70, RefDX:-60})
+        this.RefH  := 1440
+        this.RefW  := 176
+        this.RefY  := 97
+        this.RefDX := -87
+
         ; два цвета : 1 = фиолетовый 0xB300FF, 2 = розовый 0xFF00D2
         this.ShieldColors := [{id: 1, rgb: 0xB300FF, tol: 24}, {id: 2, rgb: 0xFF00D2, tol: 16}]
 
-        this.OutputIndex := OutputIndex
-        this.MaxW        := MaxW
-        this.MaxH        := MaxH
-        this.ScreenW     := 0
-        this.ScreenH     := 0
-        this.LastResult  := 0
-        this.LastX       := 0
-        this.LastY       := 0
-        this.LastError   := ""
-        this.ok          := 0
-        this.mapped      := 0
-        this.frameValid  := 0              ; 1 = в staging лежат валидные данные
-        this.CacheKey    := ""
-        this.CacheTick   := 0              ; QPC-тик
-        this.Protected   := 0
-        this.PointerVisible := 0
-        this.PointerX    := 0
-        this.PointerY    := 0
+        this.OutputIndex     := OutputIndex
+        this.MaxW            := MaxW
+        this.MaxH            := MaxH
+        this.ScreenW         := 0
+        this.ScreenH         := 0
+        this.LastResult      := 0
+        this.LastX           := 0
+        this.LastY           := 0
+        this.LastError       := ""
+        this.ok              := 0
+        this.mapped          := 0
+        this.MapPtr          := 0
+        this.MapPitch        := 0
+        this.frameValid      := 0              ; 1 = в staging лежат валидные данные
+        this.CacheKey        := ""
+        this.CacheTick       := 0              ; QPC-тик
+        this.Protected       := 0
+        this.PointerVisible  := 0
+        this.PointerX        := 0
+        this.PointerY        := 0
         this.LastPresentTime := 0          ; LastPresentTime из DXGI_OUTDUPL_FRAME_INFO
         this.LastGrabStatus  := 0          ; 1 свежий / 2 кэш / 0 нет данных / -1 ошибка
-        this.dups        := {}
-        this.outputs     := []
-        this.qpcFreq     := 1
+        this.dups            := {}
+        this.outputs         := []
+        this.qpcFreq         := 1
 
         this.vtMap        := 14
         this.vtUnmap      := 15
@@ -135,6 +184,10 @@ class DXGICapture {
     }
 
     _CreateStaging() {
+        if (!this.pDevice) {
+            this.LastError := "_CreateStaging: устройство не создано"
+            return 0
+        }
         VarSetCapacity(Desc, 44, 0)
         NumPut(this.MaxW, Desc, 0, "UInt")
         NumPut(this.MaxH, Desc, 4, "UInt")
@@ -379,6 +432,8 @@ class DXGICapture {
 
     ReleaseAllDups() {
         this._UnmapPixels()
+        if (!IsObject(this.dups))            ; [FIX-09] __Delete частично собранного объекта
+            this.dups := {}
         for idx, d in this.dups
             this._ReleaseDup(d)
         this.dups := {}
@@ -389,6 +444,16 @@ class DXGICapture {
         this.ClearCache()
     }
 
+    ; [FIX-10] старое имя, которое зовёт _main.ahk: DXGI.ReleaseDupl()
+    ReleaseDupl() {
+        this.ReleaseAllDups()
+    }
+
+    ; [FIX-10] _main.ahk зовёт DXGI.GetHRErrorText() в ветке «dxgi init fail»
+    ; такого метода не было - «unknown method» в момент ошибки.
+    GetHRErrorText() {
+        return this.LastError
+    }
 
     _Acquire(d, timeoutMs) {
         ; 1 = кадр получен, 0 = нового кадра нет (WAIT_TIMEOUT), -1 = ошибка
@@ -424,7 +489,6 @@ class DXGICapture {
         return -1
     }
 
-
     _ReleaseFrame(d) {
         if (!d || !d.frameHeld)
             return
@@ -436,8 +500,9 @@ class DXGICapture {
         d.frameHeld := 0
     }
 
-
-    _CopyRegion(d, lx, ly, w, h, dstX) {
+    ; [FIX-02] добавлен dstY: страницы ScanZones кладут зоны в разные строки
+    ; staging. все старые вызовы без dstY работают как раньше (dstY = 0)
+    _CopyRegion(d, lx, ly, w, h, dstX, dstY := 0) {
         if (!d || !d.pRes || !this.pStagingTex)
             return 0
 
@@ -471,20 +536,23 @@ class DXGICapture {
             ObjRelease(pTex2D)
             return 0
         }
-        if (dstX < 0 || (dstX + w) > this.MaxW || h > this.MaxH) {
-            this.LastError := "плитка больше staging-текстуры"
+        ; [FIX-02] проверка по обеим осям staging; dstY по умолчанию 0
+        if (dstX < 0 || (dstX + w) > this.MaxW || dstY < 0 || (dstY + h) > this.MaxH) {
+            this.LastError := "плитка больше staging-текстуры (dst " . dstX . "," . dstY
+                . " " . w . "x" . h . " > " . this.MaxW . "x" . this.MaxH . ")"
             ObjRelease(pTex2D)
             return 0
         }
 
         pBox := this.pBox
-        NumPut(lx, pBox + 0, 0, "UInt")
-        NumPut(ly, pBox + 4, 0, "UInt")
-        NumPut(lx + w, pBox + 12, 0, "UInt")
-        NumPut(ly + h, pBox + 16, 0, "UInt")
+        NumPut(lx,      pBox + 0,  0, "UInt")
+        NumPut(ly,      pBox + 4,  0, "UInt")
+        NumPut(lx + w,  pBox + 12, 0, "UInt")
+        NumPut(ly + h,  pBox + 16, 0, "UInt")
 
+        ; [FIX-02] dstY уходит в CopySubresourceRegion (6-й аргумент)
         DllCall(this.fnCopy, "Ptr", this.pContext
-            , "Ptr", this.pStagingTex, "UInt", 0, "UInt", dstX, "UInt", 0, "UInt", 0
+            , "Ptr", this.pStagingTex, "UInt", 0, "UInt", dstX, "UInt", dstY, "UInt", 0
             , "Ptr", pTex2D, "UInt", 0, "Ptr", pBox)
         ObjRelease(pTex2D)
 
@@ -505,15 +573,24 @@ class DXGICapture {
         return 1
     }
 
+    ; [FIX-01] если _Init упал ДО _CreateDevice (A_PtrSize != 8 / старая версия
+    ; AHK), fnUnmap/pContext не установлены. Раньше __Delete -> DllCall("", ...)
+    ; = краш - теперь выход по !this.fnUnmap
     _UnmapPixels() {
-        if (!this.mapped)
+        if (!this.mapped || !this.fnUnmap) {
+            this.mapped := 0
             return
+        }
         DllCall(this.fnUnmap, "Ptr", this.pContext, "Ptr", this.pStagingTex, "UInt", 0)
         this.mapped := 0
     }
 
     ;================ПОИСК================;
-    _ScanBuffer(baseX, baseY, x0, y0, w, h, color, variation, step) {
+    ; [FIX-03] cursorCheck: координаты в _ScanBuffer — ЛОКАЛЬНЫЕ для плитки,
+    ; а PointerX/PointerY — координаты выхода. проверка курсора имеет смысл
+    ; только там, где x0/y0 уже в системе выхода (FindPixel). ScanZones
+    ; передаёт 0 и не теряет пиксели из-за «сдвинутого» курсора
+    _ScanBuffer(baseX, baseY, x0, y0, w, h, color, variation, step, cursorCheck := 1) {
         tR := (color >> 16) & 0xFF
         tG := (color >> 8) & 0xFF
         tB := color & 0xFF
@@ -540,7 +617,7 @@ class DXGICapture {
                         if (b >= minB && b <= maxB) {
                             hx := x0 + (A_Index - 1) * step
                             hy := y0 + row * step
-                            if (!this.IgnoreCursor || !this._IsCursorAt(hx, hy)) {
+                            if (!this.IgnoreCursor || !cursorCheck || !this._IsCursorAt(hx, hy)) {
                                 this.LastX := hx
                                 this.LastY := hy
                                 return 1
@@ -554,7 +631,14 @@ class DXGICapture {
         return 0
     }
 
-    _ScanShieldOnce(w, h, minHits) {
+    ; [FIX-05] step реально применяется (раньше ptr += 4 было зашито)
+    ; ВНИМАНИЕ: при step > 1 можно проскочить щит шириной 1–2 px (если не было вашнота)
+    ; для боевого режима step = 1 (по умолчанию так и есть)
+    _ScanShieldOnce(w, h, minHits, step := 1) {
+        stepN := (step < 1) ? 1 : step
+        stepBytes := stepN * 4
+        cols := (w - 1) // stepN + 1
+
         pData    := this.MapPtr
         rowPitch := this.MapPitch
         c1 := this._scBounds[1]
@@ -563,7 +647,7 @@ class DXGICapture {
 
         Loop, %h% {
             ptr := pData + (A_Index - 1) * rowPitch
-            Loop, %w% {
+            Loop, %cols% {
                 c := NumGet(ptr + 0, 0, "UInt")
                 r := (c >> 16) & 0xFF
                 ; фиолетовый
@@ -590,7 +674,7 @@ class DXGICapture {
                         }
                     }
                 }
-                ptr += 4
+                ptr += stepBytes ;шаг
             }
         }
         return 0
@@ -602,7 +686,6 @@ class DXGICapture {
         return (x >= this.PointerX - 24 && x <= this.PointerX + 24
              && y >= this.PointerY - 24 && y <= this.PointerY + 24)
     }
-
 
     ;================КОНВЕЙЕР С КЭШЕМ================;
     _GrabOnce(d, lx, ly, w, h, timeoutMs) {
@@ -616,9 +699,13 @@ class DXGICapture {
         return (ok ? 1 : -1)
     }
 
-    _Grab(d, lx, ly, w, h) {
+    ; [FIX-04] timeoutMs приходит параметром (-1 = «из объекта»). правило одно
+    ; на весь файл: toMs := (timeoutMs >= 0) ? timeoutMs : this.TimeoutMs
+    ; this.TimeoutMs здесь только читается — перебоев с configure больше нет
+    _Grab(d, lx, ly, w, h, timeoutMs := -1) {
         ; 1 = свежие данные, 2 = кэш (валидный), 0 = нет данных, -1 = ошибка
         key := d.idx . "|" . lx . "|" . ly . "|" . w . "|" . h
+        toMs := (timeoutMs >= 0) ? timeoutMs : this.TimeoutMs
 
         ; кэш по QPC: при CacheMs = 0 ветка не работает
         if (this.CacheMs > 0 && this.frameValid && this.CacheKey = key) {
@@ -628,7 +715,7 @@ class DXGICapture {
             }
         }
 
-        st := this._GrabOnce(d, lx, ly, w, h, this.TimeoutMs)
+        st := this._GrabOnce(d, lx, ly, w, h, toMs)
         if (st = 1) {
             this.CacheKey  := key
             this.CacheTick := this._Now()
@@ -647,12 +734,12 @@ class DXGICapture {
             this.LastGrabStatus := 2
             return 2
         }
-        if (this.frameValid && this.TimeoutMs = 0) {
+        if (this.frameValid && toMs = 0) {
             this.LastGrabStatus := 0
             return 0
         }
         ; данных для этой области ещё нет — одна попытка с бОльшим таймаутом
-        st := this._GrabOnce(d, lx, ly, w, h, Max(this.TimeoutMs, 16))
+        st := this._GrabOnce(d, lx, ly, w, h, Max(toMs, 16))
         if (st = 1) {
             this.CacheKey  := key
             this.CacheTick := this._Now()
@@ -716,8 +803,7 @@ class DXGICapture {
         this.frameValid := 0
     }
 
-
-        ;================================;
+    ;================================;
     Configure(params := "") {
         this.ClearCache()
         if (!IsObject(params))
@@ -732,6 +818,15 @@ class DXGICapture {
             this.IgnoreCursor := params.IgnoreCursor
         if (params.HasKey("DefaultVariation"))
             this.DefaultVariation := params.DefaultVariation
+        ; [FIX-07] геометрия полосы - больше не static
+        if (params.HasKey("RefH"))
+            this.RefH := params.RefH
+        if (params.HasKey("RefW"))
+            this.RefW := params.RefW
+        if (params.HasKey("RefY"))
+            this.RefY := params.RefY
+        if (params.HasKey("RefDX"))
+            this.RefDX := params.RefDX
         if (params.HasKey("OutputIndex")) {
             this.OutputIndex := params.OutputIndex
             this.ReleaseAllDups()
@@ -756,7 +851,9 @@ class DXGICapture {
         return 0
     }
 
-    ScanShieldStripFast(X1, Y1, minHits := 2) {
+    ; [FIX-04] timeoutMs — параметр (-1 = из объекта), step — параметр (FIX-05).
+    ; _main зовёт ScanShieldStripFast(stripX, stripY, 2) - 3 аргумента, step=1
+    ScanShieldStripFast(X1, Y1, minHits := 2, step := 1, timeoutMs := -1) {
         this.LastResult := 0
         if (!this.ok || !this.pStagingTex)
             return -1
@@ -764,14 +861,24 @@ class DXGICapture {
             return 0
         if (minHits < 1)
             minHits := 1
+        stepN := (step < 1) ? 1 : step
+        toMs := (timeoutMs >= 0) ? timeoutMs : this.TimeoutMs
 
         o := this._OutputByIndex(this.OutputIndex)
         if (!o)
             return -1
 
+        ; [FIX-09] если StripW больше staging - пишет причину
+        ; (GetTargetStrip сам вызывает SetMaxSize, так что в бою этого не будет)
         w := this.StripW
-        if (w > this.MaxW)
+        if (w <= 0) {
+            this.LastError := "ScanShieldStripFast: StripW <= 0"
+            return 0
+        }
+        if (w > this.MaxW) {
+            this.LastError := "ScanShieldStripFast: StripW " w " > MaxW " this.MaxW "; читается только MaxW столбцов"
             w := this.MaxW
+        }
 
         lx := X1 - o.left
         ly := Y1 - o.top
@@ -786,7 +893,7 @@ class DXGICapture {
             if (!d)
                 return -1
 
-            st := this._Grab(d, lx, ly, w, 1)
+            st := this._Grab(d, lx, ly, w, 1, toMs)
             if (st < 0)
                 return -1
             if (st = 0) {
@@ -796,7 +903,7 @@ class DXGICapture {
 
             if (!this._MapPixels())
                 return -1
-            id := this._ScanShieldOnce(w, 1, minHits)
+            id := this._ScanShieldOnce(w, 1, minHits, stepN)
             this._UnmapPixels()
 
             this.LastResult := id
@@ -807,13 +914,16 @@ class DXGICapture {
         }
     }
 
-    FindPixel(x1, y1, x2, y2, color, variation := "", step := "") {
+    ; [FIX-04] timeoutMs приходит 8-м параметром; -1 = взять из объекта
+    FindPixel(x1, y1, x2, y2, color, variation := "", step := "", timeoutMs := -1) {
         Critical On
         try {
             this.LastResult := 0
             this.LastError  := ""
             if (!this.ok || !this.pStagingTex)
                 return -1
+
+            toMs := (timeoutMs >= 0) ? timeoutMs : this.TimeoutMs
 
             if (variation = "")
                 variation := this.DefaultVariation
@@ -849,7 +959,7 @@ class DXGICapture {
                     while (x <= g.x2) {
                         w := Min(this.MaxW, g.x2 - x + 1)
 
-                        st := this._Grab(d, x, y, w, h)
+                        st := this._Grab(d, x, y, w, h, toMs)
                         if (st < 0)
                             return -1
                         if (st > 0 && this._MapPixels()) {
@@ -874,34 +984,68 @@ class DXGICapture {
         }
     }
 
+    ; [FIX-14] «как AHK PixelSearch»: любые координаты (в т.ч. весь экран),
+    ; результат {x,y} / 0 / -1. таймаут берётся из Configure({TimeoutMs:…}).
+    PixelSearch(x1, y1, x2, y2, color, variation := "", step := "") {
+        return this.FindPixel(x1, y1, x2, y2, color, variation, step)
+    }
+
+    ; [FIX-04 & FIX-11] ранний отказ `if (W > MaxW || H > MaxH) return 0` убран:
+    ; FindPixel сам режет область на плитки MaxW x MaxH. Now Scan(0,0,5120,1440)
+    ; = 598 плиток при MaxW=200/MaxH=64 и НЕ отказывает
+    ; this.TimeoutMs не пишется (раньше был oldT/try/finally - перебой)
     Scan(X1, Y1, W, H, TargetRGB, Variation := 48, TimeoutMs := 1, Step := 1) {
         this.LastResult := 0
         if (!this.pStagingTex || X1 < 0 || Y1 < 0 || W <= 0 || H <= 0)
             return 0
-        if (W > this.MaxW || H > this.MaxH)
-            return 0
 
-        oldT := this.TimeoutMs
-        if (TimeoutMs > 0)
-            this.TimeoutMs := TimeoutMs
-
-        r := this.FindPixel(X1, Y1, X1 + W - 1, Y1 + H - 1, TargetRGB, Variation, Step)
-        this.TimeoutMs := oldT
+        toMs := (TimeoutMs >= 0) ? TimeoutMs : this.TimeoutMs
+        r := this.FindPixel(X1, Y1, X1 + W - 1, Y1 + H - 1, TargetRGB, Variation, Step, toMs)
         return (IsObject(r) ? 1 : 0)
     }
 
-    ScanShieldStrip(X1, Y1, TimeoutMs := 1, Step := 2) {
-        return this.ScanShieldStripFast(X1, Y1, 1)
+    ; [FIX-10] полоса по StripW: X1,Y1 — левый верхний угол, высота 1 px
+    ScanStrip(X1, Y1, TargetRGB, Variation := 48, TimeoutMs := 1, Step := 1) {
+        w := this.StripW
+        toMs := (TimeoutMs >= 0) ? TimeoutMs : this.TimeoutMs
+        r := this.FindPixel(X1, Y1, X1 + w - 1, Y1, TargetRGB, Variation, Step, toMs)
+        return (IsObject(r) ? 1 : 0)
     }
 
+    ; [FIX-04] без oldT/try/finally: таймаут идёт параметром вниз
+    ; ВАРИАНТ (осознанно): Step по умолчанию 1, а не 2, как было раньше —
+    ; единое поведение с ScanShieldStripFast и предупреждение FIX-05
+    ; (при step > 1 можно проскочить щит 1–2 px). _main.ahk этот метод
+    ; в активном коде не вызывает (только в закомментированном блоке)
+    ScanShieldStrip(X1, Y1, TimeoutMs := 1, Step := 1) {
+        toMs := (TimeoutMs >= 0) ? TimeoutMs : this.TimeoutMs
+        return this.ScanShieldStripFast(X1, Y1, 1, Step, toMs)
+    }
+
+    ; [FIX-03] полный пересбор (см. ПРИЛОЖЕНИЕ A):
+    ;   - TimeoutMs — параметром; 0 от _main превращается в min 4 мс
+    ;     (AcquireNextFrame(0) почти всегда WAIT_TIMEOUT -> ложное "")
+    ;   - зоны режутся границами выхода, а не отбрасываются (мультимонитор)
+    ;   - зоны любой высоты укладываются в СТРАНИЦЫ staging по dstY
+    ;   - FIX-13: зона шире MaxW режется по x на куски, а не обрезается
+    ;   - ОДИН _Acquire на все страницы выхода (кадр держится d.pRes)
+    ;   - LastX/LastY переводятся в ЭКРАННЫЕ координаты
     ScanZones(zones, TimeoutMs := 4, Step := 4) {
         Critical On
         try {
-            this.LastError := ""
+            this.LastError  := ""
+            this.LastResult := 0
             if (!this.ok || !this.pStagingTex || !IsObject(zones))
                 return ""
 
+            ; [FIX-03] 0 от _main не должен уходить в AcquireNextFrame(0)
+            toMs := (TimeoutMs > 0) ? TimeoutMs : Max(this.TimeoutMs, 4)
             stepN := (Step < 1) ? 1 : Step
+
+            ; [FIX-03] ScanZones пишет зоны в staging напрямую (_CopyRegion),
+            ; поэтому старый ключ кэша больше не описывает содержимое staging
+            this.ClearCache()
+
             valid := []
             for _, z in zones {
                 if (!IsObject(z))
@@ -924,51 +1068,106 @@ class DXGICapture {
                 if (o.rotated)
                     continue
 
-                group := []
-                dstX := 0
+                parts := []
                 for _, z in valid {
-                    if (z.x < o.left || z.y < o.top || z.x + z.w > o.right || z.y + z.h > o.bottom)
-                        continue
-                    if (z.h > this.MaxH || (dstX + z.w) > this.MaxW)
-                        continue
-                    group.Push({z: z, dstX: dstX})
-                    dstX += z.w
+                    zx1 := Max(z.x, o.left), zy1 := Max(z.y, o.top)
+                    zx2 := Min(z.x + z.w, o.right), zy2 := Min(z.y + z.h, o.bottom)
+                    if (zx2 <= zx1 || zy2 <= zy1)
+                        continue                    ; зона не пересекает этот выход
+                    cw := zx2 - zx1
+                    ch := zy2 - zy1
+                    ; [FIX-13] по x НЕ обрезает: режем зону на куски по MaxW,
+                    ; иначе правый край зоны (5120 px при MaxW=256) терялся
+                    xOff := 0
+                    while (xOff < cw) {
+                        ww := Min(this.MaxW, cw - xOff)
+                        yOff := 0
+                        while (yOff < ch) {
+                            hh := Min(this.MaxH, ch - yOff)
+                            parts.Push({name: z.name
+                                      , lx: zx1 - o.left + xOff
+                                      , ly: (zy1 - o.top) + yOff
+                                      , w: ww, h: hh
+                                      , sx: zx1 + xOff, sy: zy1 + yOff
+                                      , color: z.color, tol: z.tol})
+                            yOff += hh
+                        }
+                        xOff += ww
+                    }
                 }
-                if (!group.Length())
+                if (!parts.Length())
                     continue
 
                 d := this._EnsureDup(o.idx)
                 if (!d)
                     continue
 
-                st := this._Acquire(d, this.TimeoutMs)
+                ; [FIX-03] ОДИН кадр на все страницы этого выхода
+                st := this._Acquire(d, toMs)
                 if (st != 1) {
                     this._ReleaseFrame(d)
+                    ; [FIX-03] как в _Grab: битый дубликатор не оставляем жить
+                    if (st = -1)
+                        this._HandleError(d, d.lastHR)
                     continue
                 }
-                allOk := 1
-                for _, gz in group {
-                    if (!this._CopyRegion(d, gz.z.x - o.left, gz.z.y - o.top, gz.z.w, gz.z.h, gz.dstX)) {
-                        allOk := 0
-                        break
-                    }
-                }
-                this._ReleaseFrame(d)
-                if (!allOk)
-                    continue
 
-                if (!this._MapPixels())
-                    continue
-                for _, gz in group {
-                    if (this._ScanBuffer(gz.dstX, 0, 0, 0, gz.z.w, gz.z.h, gz.z.color, gz.z.tol, stepN)) {
+                try {
+                    i := 1
+                    while (i <= parts.Length()) {
+                        ; укладка частей в страницу staging по вертикали
+                        group := []
+                        dstY := 0
+                        while (i <= parts.Length()) {
+                            p := parts[i]
+                            if (dstY + p.h > this.MaxH)
+                                break
+                            p.dstY := dstY
+                            group.Push(p)
+                            dstY += p.h
+                            i++
+                        }
+                        if (!group.Length())
+                            break
+
+                        allOk := 1
+                        for _, gz in group {
+                            ; [FIX-02] каждая часть - в свою строку страницы
+                            if (!this._CopyRegion(d, gz.lx, gz.ly, gz.w, gz.h, 0, gz.dstY)) {
+                                allOk := 0
+                                break
+                            }
+                        }
+                        if (!allOk)
+                            continue                    ; LastError уже выставлен _CopyRegion
+
+                        if (!this._MapPixels())
+                            continue
+
+                        hit := 0
+                        hitName := ""
+                        for _, gz in group {
+                            ; [FIX-03] cursorCheck = 0: координаты плитки не экранные
+                            if (this._ScanBuffer(0, gz.dstY, 0, 0, gz.w, gz.h
+                                               , gz.color, gz.tol, stepN, 0)) {
+                                hit := 1
+                                hitName := gz.name
+                                ; [FIX-03] локальные -> экранные
+                                this.LastX := gz.sx + this.LastX
+                                this.LastY := gz.sy + this.LastY
+                                this.LastResult := 1
+                                break
+                            }
+                        }
                         this._UnmapPixels()
-                        this.LastResult := 1
-                        this.LastX := gz.z.x + this.LastX
-                        this.LastY := gz.z.y + this.LastY
-                        return gz.z.name
+                        if (hit) {
+                            this._ReleaseFrame(d)
+                            return hitName
+                        }
                     }
+                } finally {
+                    this._ReleaseFrame(d)
                 }
-                this._UnmapPixels()
             }
             return ""
         } finally {
@@ -978,12 +1177,17 @@ class DXGICapture {
     }
 
     GetTargetStrip(hwnd, ByRef outX, ByRef outY, ByRef outW) {
-        static REF_H := 1440, REF_W := 176, REF_Y := 97, REF_DX := -87
-
+        ; [FIX-07] REF_H/REF_W/REF_Y/REF_DX были static под мой 5120x1440
+        ; теперь это поля объекта (this.RefH/...) - меняются через Configure
         if (!hwnd)
             hwnd := DllCall("GetForegroundWindow", "Ptr")
         if (!hwnd)
             return 0
+        ; [FIX-09] не дёргаем DllCall с пустыми буферами, если _Init не прошёл
+        if (!this.ok || !this.pRectBuf || !this.pPointBuf) {
+            this.LastError := "GetTargetStrip: объект не инициализирован"
+            return 0
+        }
 
         DllCall("GetClientRect", "Ptr", hwnd, "Ptr", this.pRectBuf)
         cw := NumGet(this.pRectBuf, 8, "Int")
@@ -1010,8 +1214,10 @@ class DXGICapture {
             this.EnsureReady()
         }
 
-        scale := ch / REF_H
-        w := Round(REF_W * scale)
+        ; [FIX-07] защита от RefH = 0 (деление на ноль) - вариация хуже падения
+        refH := (this.RefH > 0) ? this.RefH : 1440
+        scale := ch / refH
+        w := Round(this.RefW * scale)
         if (w < 8)
             w := 8
         if (w > this.MaxW)
@@ -1027,8 +1233,8 @@ class DXGICapture {
         }
 
         outW := w
-        outY := sy + Round(REF_Y * scale)
-        outX := cx + Round(REF_DX * scale)
+        outY := sy + Round(this.RefY * scale)
+        outX := cx + Round(this.RefDX * scale)
         return 1
     }
 
@@ -1051,6 +1257,8 @@ class DXGICapture {
         return -1
     }
 
+    ; [FIX-06] st = -1 (ACCESS_LOST / DEVICE_REMOVED) раньше просто терялся,
+    ; и дубликатор оставался битым до конца боя. теперь идёт в _HandleError
     FlushFrame() {
         this.ClearCache()
         for idx, d in this.dups {
@@ -1060,12 +1268,35 @@ class DXGICapture {
             st := this._Acquire(d, 0)
             if (st = 1)
                 this._ReleaseFrame(d)
+            else if (st = -1)
+                this._HandleError(d, d.lastHR)
         }
     }
 
+    ; [FIX-15] защита от гигантских значений: D3D11 staging имеет предел,
+    ; 100000 x 100000 x 4 = 40 ГБ -> CreateTexture2D падал/вешал драйвер
+    ; при сбое создания staging размеры откатываются на прежние
+    ; staging пересоздаётся - объект остаётся рабочим
+    ; критерий «0 + LastError» при этом сохраняется
     SetMaxSize(w, h) {
+        this.LastError := ""                 ; успех не должен оставлять старую ошибку
+        if (w <= 0 || h <= 0) {
+            this.LastError := "SetMaxSize: неверные размеры"
+            return 0
+        }
+        if (w * h * 4 > 256 * 1024 * 1024) {
+            this.LastError := "SetMaxSize: " (w * h * 4) " байт > 256 МБ"
+            return 0
+        }
         if (w = this.MaxW && h = this.MaxH)
             return 1
+        if (!this.pDevice) {
+            this.LastError := "SetMaxSize: устройство не создано (_Init не прошёл)"
+            return 0
+        }
+
+        oldW := this.MaxW
+        oldH := this.MaxH
         this.MaxW := w
         this.MaxH := h
         this.ClearCache()
@@ -1073,7 +1304,32 @@ class DXGICapture {
             ObjRelease(this.pStagingTex)
             this.pStagingTex := 0
         }
-        return this._CreateStaging()
+        if (this._CreateStaging())
+            return 1
+
+        ; откат: не оставляет объект без staging-текстуры
+        this.MaxW := oldW
+        this.MaxH := oldH
+        failMsg := this.LastError
+        if (this._CreateStaging())
+            this.LastError := "SetMaxSize: не удалось " w "x" h " (" failMsg
+                . "); откат на " oldW "x" oldH
+        return 0
+    }
+
+    ; [FIX-12] удобный подбор staging: SetScanLimits(5120, 1440) ->
+    ; один буфер 29.5 МБ вместо 598 маленьких плиток. проверяет лимит D3D11
+    SetScanLimits(maxW, maxH) {
+        this.LastError := ""
+        if (maxW <= 0 || maxH <= 0) {
+            this.LastError := "SetScanLimits: неверные размеры"
+            return 0
+        }
+        if (maxW * maxH * 4 > 256 * 1024 * 1024) {
+            this.LastError := "SetScanLimits: > 256 MB staging"
+            return 0
+        }
+        return this.SetMaxSize(maxW, maxH)
     }
 
     SelfTest() {
@@ -1135,7 +1391,7 @@ class DXGICapture {
     }
 
     __Delete() {
-        this._UnmapPixels()
+        this._UnmapPixels()                 ; [FIX-01] безопасно при неполной сборке
         this.ReleaseAllDups()
         if (this.pStagingTex) {
             ObjRelease(this.pStagingTex)
@@ -1151,6 +1407,7 @@ class DXGICapture {
         }
     }
 }
+
 
 InitCore() {
     Process, Priority, , H
@@ -1240,13 +1497,13 @@ DXGI_DelayUs(us) {
     tStart := NumGet(pQpcA, 0, "Int64")
     targetTicks := Round(us * Frequency / 1000000)
 
-    ; Если задержка > 2 мс, основную часть спим через NtDelayExecution (передавая Int64* напрямую)
+    ; eсли задержка > 2 мс, основную часть спиt через NtDelayExecution (передавая Int64* напрямую)
     if (us > 2000) {
         sleep100ns := -Round((us - 1500) * 10)
         DllCall("ntdll\NtDelayExecution", "Int", 0, "Int64*", sleep100ns)
     }
 
-    ; Точная доводка до микросекунды по аппаратному QPC (гарантирует паузу даже если NtDelay вернулся раньше)
+    ; tочная доводка до микросекунды по аппаратному QPC (гарантирует паузу даже если NtDelay вернулся раньше)
     Loop {
         DllCall(FnQPC, "Ptr", pQpcA)
         if ((NumGet(pQpcA, 0, "Int64") - tStart) >= targetTicks)
